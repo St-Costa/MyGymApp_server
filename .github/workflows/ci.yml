@@ -2,18 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
-    branches: [main]
+    branches: [master]
 
 jobs:
   test:
     name: Lint & test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -40,4 +40,8 @@ jobs:
           # (83.0.0) entirely — verified 2026-08 that no compatible neurokit2
           # release exists yet. Re-check this exclusion whenever neurokit2 is
           # upgraded; drop it once a version without the setuptools pin ships.
-          pip-audit . --ignore-vuln PYSEC-2026-3447
+          # --ignore-vuln GHSA-xmj3-9gf7-h52w (low): setuptools<84.1 path escape
+          # in the legacy wheel-to-egg install path, Windows only. This project
+          # runs on Linux in Docker and never installs eggs. Same blocker as above:
+          # neurokit2 0.3.0 (latest, checked 2026-11-04) still pins setuptools<82.
+          pip-audit . --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w
