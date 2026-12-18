@@ -51,11 +51,13 @@ from app.storage import (
 
 logger = logging.getLogger("mygymapp.repo")
 
-# The two subtrees a repo-file relPath is allowed to live under. Anything
-# else — or any path escaping these via `..`, an absolute path, a symlink —
+# The two subtrees a repo-file relPath is allowed to live under, plus the one
+# small human-authored absence ledger. Anything else — or any path escaping
+# these via `..`, an absolute path, a symlink —
 # is a 422 (see validate_rel_path). This is the one endpoint where a
 # malicious/buggy client could otherwise write an arbitrary path.
 _ALLOWED_PREFIXES = ("exercises/", "routines/")
+_ALLOWED_EXACT_PATHS = frozenset({"history/_absences.yaml"})
 
 # Files whose basename starts with this are written + committed like any
 # other, but never produce an exercises/routines SQL row (the phone's
@@ -115,8 +117,10 @@ def validate_rel_path(rel_path: str) -> Path:
         raise RepoPathError(f"relPath must be relative: {rel_path!r}")
     if ".." in pure.parts:
         raise RepoPathError(f"relPath must not contain '..': {rel_path!r}")
-    if not rel_path.startswith(_ALLOWED_PREFIXES):
-        raise RepoPathError(f"relPath must be under exercises/ or routines/: {rel_path!r}")
+    if not rel_path.startswith(_ALLOWED_PREFIXES) and rel_path not in _ALLOWED_EXACT_PATHS:
+        raise RepoPathError(
+            f"relPath must be under exercises/, routines/, or an allowed ledger path: {rel_path!r}"
+        )
 
     raw_root = RAW_DIR.resolve()
     resolved = (raw_root / pure).resolve()

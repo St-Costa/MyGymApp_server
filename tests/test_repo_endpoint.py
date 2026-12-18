@@ -217,6 +217,22 @@ def test_debug_backup_file_is_committed_but_never_a_row(app_client) -> None:
     assert len(tombstones) == 1
 
 
+def test_absence_ledger_is_stored_and_manifested_without_sql_parsing(app_client) -> None:
+    ledger = b'---\nabsences:\n  - date: "2026-12-18"\n    reason: "BAD_WEATHER"\n---\n'
+    rel = "history/_absences.yaml"
+
+    up = post_repo(app_client, ledger, rel_path=rel, content_hash=content_hash_of(ledger))
+    assert up.status_code == 200
+    assert up.json() == {"relPath": rel, "status": "stored"}
+    settle_backup()
+
+    import app.config
+
+    assert (app.config.RAW_DIR / rel).read_bytes() == ledger
+    manifest = app_client.get("/v1/manifest", headers=auth_headers()).json()
+    assert rel in manifest["files"]
+
+
 # --- auth -----------------------------------------------------------------
 
 
