@@ -61,6 +61,28 @@ def test_duplicate_ecg_delivery_is_a_safe_noop(app_client) -> None:
     assert count == 1
 
 
+def test_duplicate_ecg_restores_missing_decompressed_raw_file(app_client) -> None:
+    import app.config
+
+    raw = build_ecg_bytes()
+    assert post_ecg(app_client, raw).json()["status"] == "stored"
+    path = app.config.RAW_DIR / "ecg/3c4d5e6f.ecg"
+    path.unlink()
+    assert post_ecg(app_client, raw).json()["status"] == "stored"
+    assert path.read_bytes() == raw
+
+
+def test_duplicate_ecg_refuses_a_different_existing_raw_file(app_client) -> None:
+    import app.config
+
+    raw = build_ecg_bytes()
+    assert post_ecg(app_client, raw).json()["status"] == "stored"
+    path = app.config.RAW_DIR / "ecg/3c4d5e6f.ecg"
+    path.write_bytes(b"other recording")
+    assert post_ecg(app_client, raw).status_code == 409
+    assert path.read_bytes() == b"other recording"
+
+
 def test_resend_with_different_hash_overwrites_not_errors(app_client) -> None:
     """ECG_SPEC.md point 4: a resend for a known sessionId with a *different*
     hash is unexpected (phone captures ECG exactly once) but must still be
@@ -479,6 +501,7 @@ def test_bulk_ecg_stored(app_client) -> None:
 
     # Verify both files exist in raw store
     import app.config
+
     assert (app.config.RAW_DIR / "ecg/ecg00001.ecg").exists()
     assert (app.config.RAW_DIR / "ecg/ecg00002.ecg").exists()
 

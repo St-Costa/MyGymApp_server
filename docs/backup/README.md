@@ -1,5 +1,40 @@
 # Git-versioned backup store + repo-file ingestion
 
+## Conditional sync and repair
+
+The current Android client uses `POST /v1/sync-safe/sessions`, `/readiness`,
+`/scale-weighins`, `/ecg` and `/repo/bulk`. Each envelope includes `baseHash`,
+the last server-confirmed hash of the raw file (empty for an unknown baseline).
+ECG's baseline is the decompressed recording hash; its transport `contentHash`
+still covers gzip bytes. An existing file is changed only if its current hash
+matches the baseline or already equals the incoming content. A conflicting
+single request returns HTTP 409; a bulk repo item returns `status: error`.
+Repo deletions also require the matching baseline. A deleted repo path with a
+server tombstone is not silently recreated. `mustExist: true` additionally
+requires the server file to remain present; this is used when the user explicitly
+chooses a phone version after seeing a conflict.
+
+`POST /v1/repair/{sessions,readiness,scale-weighins,ecg,repo}` accepts the
+corresponding multipart envelope and payload, creates a missing raw file without
+replacing an existing one, and returns a conflict for different bytes. Repo
+repair refuses paths with deletion tombstones. Readiness repair reconstructs
+index metadata from the same raw snapshot. Publication uses a same-directory
+staged file and an atomic no-replace link. Normal record updates also use a staged,
+fsynced atomic replacement, so a failed update does not truncate the old file. Duplicate receipts for the four record
+pipelines now also check the raw file: a missing file is recreated, while different
+existing raw bytes are reported as a conflict. For ECG, compare decompressed bytes,
+not the transport gzip hash. Parsing remains best effort after durable storage.
+
+`GET /v1/manifest?fresh=true` walks and hashes the live raw store without reusing
+the manifest or per-file cache and adds `fresh: true` to the response. A client
+must reject a missing acknowledgement rather than assuming an older server honored
+the query. In-process conditional checks and raw writes share one lock; this
+contract assumes the deployment's configured **single Uvicorn worker**. External
+filesystem writers and deployments with multiple workers do not participate in
+that lock. Legacy endpoints remain for old clients and retain their unconditional
+update behavior, so coordinated deployment of the new server and app is required
+for conflict protection.
+
 ## What it does
 
 Two things, added together (design brief: `docs/backup-server-brief.md`):

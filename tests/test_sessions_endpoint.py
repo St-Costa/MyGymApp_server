@@ -49,6 +49,45 @@ def test_duplicate_delivery_is_a_safe_noop(app_client) -> None:
     assert count == 1
 
 
+def test_missing_raw_file_is_restored_even_when_receipt_exists(app_client) -> None:
+    import app.config
+
+    assert post_session(app_client).json()["status"] == "stored"
+    raw_path = app.config.RAW_DIR / "2025/04/2025-04-15_rt-b2c3d4e5_3c4d5e6f.md"
+    raw_path.unlink()
+    second = post_session(app_client)
+    assert second.json()["status"] == "updated"
+    assert raw_path.read_bytes() == SESSION_MD.encode()
+
+
+def test_receipt_does_not_hide_or_overwrite_different_raw_file(app_client) -> None:
+    import app.config
+
+    assert post_session(app_client).json()["status"] == "stored"
+    raw_path = app.config.RAW_DIR / "2025/04/2025-04-15_rt-b2c3d4e5_3c4d5e6f.md"
+    raw_path.write_bytes(b"server changed")
+    assert post_session(app_client).status_code == 409
+    assert raw_path.read_bytes() == b"server changed"
+
+
+def test_missing_raw_repair_does_not_replace_a_concurrent_writer(app_client, monkeypatch) -> None:
+    import app.config
+    import app.ingestion
+
+    assert post_session(app_client).json()["status"] == "stored"
+    raw_path = app.config.RAW_DIR / "2025/04/2025-04-15_rt-b2c3d4e5_3c4d5e6f.md"
+    raw_path.unlink()
+    original_link = app.ingestion.os.link
+
+    def concurrent_write(src, dst):
+        raw_path.write_bytes(b"new concurrent content")
+        return original_link(src, dst)
+
+    monkeypatch.setattr(app.ingestion.os, "link", concurrent_write)
+    assert post_session(app_client).status_code == 409
+    assert raw_path.read_bytes() == b"new concurrent content"
+
+
 def test_hash_mismatch_writes_nothing(app_client) -> None:
     response = post_session(app_client, content_hash="sha256:" + "0" * 64)
     assert response.status_code == 422
@@ -180,11 +219,7 @@ def test_bodyweight_set_materialized_weight_and_audit_fields_round_trip(app_clie
     # the bwLoadPercent/bwBaseWeightKg audit pair. weight must flow into
     # exercise_sets unchanged and land in tonnage like any other weight.
     md = SESSION_MD.replace(
-        "    sets:\n"
-        "      - reps: 8\n"
-        "        weight: 80.0\n"
-        "      - reps: 6\n"
-        "        weight: 85.0\n",
+        "    sets:\n      - reps: 8\n        weight: 80.0\n      - reps: 6\n        weight: 85.0\n",
         "    sets:\n"
         "      - reps: 10\n"
         "        weight: 61.5\n"
@@ -278,6 +313,7 @@ def test_bulk_sessions_stored(app_client) -> None:
 
     # Verify both files exist in raw store
     import app.config
+
     assert (app.config.RAW_DIR / "2025/04/sess_11111111.md").exists()
     assert (app.config.RAW_DIR / "2025/04/sess_22222222.md").exists()
 

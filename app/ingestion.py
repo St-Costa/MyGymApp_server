@@ -21,7 +21,9 @@ import gzip
 import hashlib
 import logging
 import os
+import shutil
 import sqlite3
+import tempfile
 import traceback
 import zlib
 from collections.abc import Callable
@@ -39,6 +41,7 @@ from app.parsing import (
     parse_scale_weighin_file,
     parse_session_file,
 )
+from app.raw_store_lock import locked_raw_store
 from app.storage import (
     ParsedEcg,
     ParsedReadiness,
@@ -51,6 +54,10 @@ from app.storage import (
 )
 
 logger = logging.getLogger("mygymapp.ingestion")
+
+
+class RawStoreConflictError(ValueError):
+    """The database receipt and the existing raw file disagree."""
 
 
 class HashMismatchError(ValueError):
@@ -75,6 +82,10 @@ class Envelope:
     # (int 1..5 or literal null); routes.py has already rejected any other
     # shape with a 400 by the time it lands here. Never coerce None to 0.
     sleep_quality: int | None = None
+    repair_only: bool = False
+    conditional: bool = False
+    base_hash: str = ""
+    require_existing: bool = False
 
 
 @dataclass
@@ -103,66 +114,112 @@ def verify_content_hash(raw_bytes: bytes, envelope: Envelope) -> None:
         )
 
 
-def write_raw_file(raw_bytes: bytes, rel_path: str) -> Path:
-    """Step 5. Writes the raw bytes to RAW_DIR/<relPath>, creating parent dirs
-    as needed, and fsyncs before returning so the write is durable before the
-    caller proceeds to step 6 (parse). This is the durable source of truth —
-    see docs/sync-ingestion/SPEC.md "raw-first, parse-second"."""
+def _write_raw_atomically(rel_path: str, raw_bytes: bytes | None, src_path: Path | None) -> Path:
+    """Publish a durable complete snapshot without truncating the previous version."""
     target = RAW_DIR / rel_path
     target.parent.mkdir(parents=True, exist_ok=True)
-
-    # Write + explicit flush/fsync rather than a plain Path.write_bytes(), so
-    # a crash immediately after this call can't leave a truncated file — the
-    # raw store is the one thing this server is never allowed to lose.
-    with open(target, "wb") as f:
-        f.write(raw_bytes)
-        f.flush()
-        os.fsync(f.fileno())
-    # Fsync the parent dir so the new entry itself is durable on crash
-    # (file-fsync alone doesn't guarantee the directory entry on ext4).
+    fd, temp_name = tempfile.mkstemp(prefix=".incoming-", dir=target.parent)
     try:
+        with os.fdopen(fd, "wb") as out:
+            if src_path is not None:
+                with src_path.open("rb") as source:
+                    shutil.copyfileobj(source, out)
+            else:
+                assert raw_bytes is not None
+                out.write(raw_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp_name, target)
         dir_fd = os.open(target.parent, os.O_DIRECTORY)
-    except OSError:
-        pass
-    else:
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+        from app.repo import _bump_write_generation
 
-    return target
+        _bump_write_generation()
+        return target
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def write_raw_file(raw_bytes: bytes, rel_path: str) -> Path:
+    """Store raw bytes durably before parsing, with atomic replacement."""
+    return _write_raw_atomically(rel_path, raw_bytes, None)
 
 
 def write_raw_file_from_path(src_path: Path, rel_path: str) -> Path:
-    """Step 5 (streaming variant). Copies the already-written temp file at
-    `src_path` to RAW_DIR/<relPath>, creating parent dirs as needed, and
-    fsyncs before returning so the write is durable before the caller proceeds
-    to step 6 (parse). This is used when the upload was streamed directly to
-    a temp file to avoid buffering large files in memory."""
-    target = RAW_DIR / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
+    """Stream a verified snapshot to a durable atomic replacement."""
+    return _write_raw_atomically(rel_path, None, src_path)
 
-    # Copy the temp file to the final location with explicit flush/fsync
-    with open(src_path, "rb") as src, open(target, "wb") as dst:
-        while chunk := src.read(1024 * 1024):  # 1MB chunks
-            dst.write(chunk)
-        dst.flush()
-        os.fsync(dst.fileno())
 
-    # Fsync the parent dir so the new entry itself is durable on crash
+def restore_missing_raw_file(
+    envelope: Envelope, raw_bytes: bytes | None, src_path: Path | None
+) -> bool:
+    """Publish verified bytes only if absent, never replacing a concurrent writer."""
+    target = RAW_DIR / envelope.rel_path
     try:
-        dir_fd = os.open(target.parent, os.O_DIRECTORY)
-    except OSError:
+        with target.open("rb") as existing:
+            actual = "sha256:" + hashlib.file_digest(existing, "sha256").hexdigest()
+        if actual != envelope.content_hash:
+            raise RawStoreConflictError("raw file differs from the recorded receipt")
+        return False
+    except FileNotFoundError:
         pass
-    else:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".repair-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            if src_path is not None:
+                with src_path.open("rb") as source:
+                    shutil.copyfileobj(source, out)
+            else:
+                assert raw_bytes is not None
+                out.write(raw_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(temp_name, target)
+        except FileExistsError:
+            with target.open("rb") as existing:
+                actual = "sha256:" + hashlib.file_digest(existing, "sha256").hexdigest()
+            if actual != envelope.content_hash:
+                raise RawStoreConflictError("raw file differs from the recorded receipt") from None
+            return False
+        dir_fd = os.open(target.parent, os.O_DIRECTORY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+        from app.repo import _bump_write_generation
 
-    return target
+        _bump_write_generation()
+        return True
+    finally:
+        os.unlink(temp_name)
 
 
+def check_conditional_write(envelope: Envelope, incoming_raw_hash: str) -> str | None:
+    """Accept only an unchanged baseline, absent path, or identical bytes."""
+    if not envelope.conditional:
+        return
+    target = RAW_DIR / envelope.rel_path
+    try:
+        with target.open("rb") as current:
+            current_hash = "sha256:" + hashlib.file_digest(current, "sha256").hexdigest()
+    except FileNotFoundError:
+        if envelope.require_existing:
+            raise RawStoreConflictError("server file no longer exists") from None
+        return
+    if current_hash not in (incoming_raw_hash, envelope.base_hash):
+        raise RawStoreConflictError("server file changed since the last confirmed sync")
+    return current_hash
+
+
+@locked_raw_store
 def ingest_record[T](
     conn: sqlite3.Connection,
     envelope: Envelope,
@@ -188,20 +245,31 @@ def ingest_record[T](
     if (raw_bytes is None) == (src_path is None):
         raise ValueError("exactly one of raw_bytes or src_path must be provided")
 
+    current_raw_hash = check_conditional_write(envelope, envelope.content_hash)
     stored_hash = get_stored_content_hash(conn, envelope.record_id, table=table)
 
-    if stored_hash is not None and stored_hash == envelope.content_hash:
-        # Step 4, case 2: retried duplicate delivery. Safe no-op — the sender
-        # just didn't see the previous success response.
-        return IngestResult(record_id=envelope.record_id, status="duplicate")
+    repaired = False
+    duplicate_can_verify = not envelope.conditional or current_raw_hash in (
+        None,
+        envelope.content_hash,
+    )
+    if envelope.repair_only or (stored_hash == envelope.content_hash and duplicate_can_verify):
+        repaired = restore_missing_raw_file(envelope, raw_bytes, src_path)
+        if stored_hash == envelope.content_hash:
+            return IngestResult(
+                record_id=envelope.record_id,
+                status="updated" if repaired else "duplicate",
+                stored_rel_path=envelope.rel_path if repaired else None,
+            )
 
     is_update = stored_hash is not None  # case 3: existing record, new content
 
-    # Step 5 — must succeed and be durable before we touch the database at all.
-    if src_path is not None:
-        write_raw_file_from_path(src_path, envelope.rel_path)
-    else:
-        write_raw_file(raw_bytes, envelope.rel_path)
+    # A repair has already published the file without replacing an existing one.
+    if not envelope.repair_only:
+        if src_path is not None:
+            write_raw_file_from_path(src_path, envelope.rel_path)
+        else:
+            write_raw_file(raw_bytes, envelope.rel_path)
 
     received_at = datetime.now(UTC).isoformat()
 
@@ -281,6 +349,8 @@ def ingest_readiness(
 
     def parse_fn(raw: bytes) -> ParsedReadiness:
         parsed = parse_readiness_file(raw)
+        if envelope.repair_only:
+            return parsed
         return replace(
             parsed,
             steps_avg_per_day=envelope.steps_avg_per_day,
@@ -452,6 +522,7 @@ def _store_ecg_header_best_effort(
     return parsed
 
 
+@locked_raw_store
 def ingest_ecg(
     conn: sqlite3.Connection,
     envelope: Envelope,
@@ -475,11 +546,31 @@ def ingest_ecg(
     if (compressed_bytes is None) == (src_path is None):
         raise ValueError("exactly one of compressed_bytes or src_path must be provided")
 
+    duplicate_can_verify = True
+    if envelope.conditional:
+        compressed = compressed_bytes if compressed_bytes is not None else src_path.read_bytes()
+        raw, target_path = _gunzip_ecg_or_fallback(envelope, compressed)
+        incoming_raw_hash = compute_content_hash(raw)
+        current_raw_hash = check_conditional_write(
+            replace(envelope, rel_path=target_path), incoming_raw_hash
+        )
+        duplicate_can_verify = current_raw_hash in (None, incoming_raw_hash)
     stored_hash = get_stored_content_hash(conn, envelope.record_id, table="ecg_recordings")
 
-    if stored_hash is not None and stored_hash == envelope.content_hash:
-        # Step 4: retried duplicate delivery — safe no-op.
-        return IngestResult(record_id=envelope.record_id, status="duplicate")
+    if envelope.repair_only or (stored_hash == envelope.content_hash and duplicate_can_verify):
+        # The receipt is for gzip bytes, but the live file is decompressed.
+        compressed = compressed_bytes if compressed_bytes is not None else src_path.read_bytes()
+        raw, target_path = _gunzip_ecg_or_fallback(envelope, compressed)
+        raw_envelope = replace(
+            envelope, rel_path=target_path, content_hash=compute_content_hash(raw)
+        )
+        restored = restore_missing_raw_file(raw_envelope, raw, None)
+        if stored_hash == envelope.content_hash:
+            return IngestResult(
+                record_id=envelope.record_id,
+                status="stored" if restored else "duplicate",
+                stored_rel_path=target_path if restored else None,
+            )
 
     if stored_hash is not None:
         # Step 5: a resend for a known sessionId with a *different* hash is
@@ -503,7 +594,8 @@ def ingest_ecg(
     # Step 8: write the bytes (decompressed in the normal case) — the raw
     # store stays directly usable without any reader needing to know it was
     # ever gzipped in transit.
-    write_raw_file(raw_bytes, target_path)
+    if not envelope.repair_only:
+        write_raw_file(raw_bytes, target_path)
 
     parsed = _store_ecg_header_best_effort(conn, envelope, raw_bytes, target_path, received_at)
     if parsed is None:

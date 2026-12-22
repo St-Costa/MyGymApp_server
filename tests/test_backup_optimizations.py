@@ -38,6 +38,19 @@ def test_manifest_is_cached_between_calls_with_no_writes(app_client) -> None:
     assert "generatedAt" in second
 
 
+def test_fresh_manifest_detects_out_of_band_deletion(app_client) -> None:
+    import app.config
+
+    assert post_repo(app_client).json()["status"] == "stored"
+    settle_backup()
+    rel_path = "exercises/bench-press-ex-a1b2c3d4.md"
+    assert rel_path in app_client.get("/v1/manifest", headers=auth_headers()).json()["files"]
+    (app.config.RAW_DIR / rel_path).unlink()
+    fresh = app_client.get("/v1/manifest?fresh=true", headers=auth_headers()).json()
+    assert fresh["fresh"] is True
+    assert rel_path not in fresh["files"]
+
+
 def test_manifest_cache_invalidated_by_a_new_write(app_client) -> None:
     assert post_repo(app_client).json()["status"] == "stored"
     settle_backup()

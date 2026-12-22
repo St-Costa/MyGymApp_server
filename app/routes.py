@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -42,16 +43,18 @@ from app.analysis import (
     session_load_trend,
     vo2max_4week_trend,
 )
-from app.config import DB_PATH
+from app.config import DB_PATH, RAW_DIR
 from app.git_backup import request_commit
 from app.ingestion import (
     Envelope,
     IngestResult,
+    RawStoreConflictError,
     ingest_ecg,
     ingest_readiness,
     ingest_scale_weighin,
     ingest_session,
 )
+from app.raw_store_lock import raw_store_lock
 from app.repo import (
     BULK_MAX_FILES,
     BULK_MAX_TOTAL_BYTES,
@@ -63,6 +66,7 @@ from app.repo import (
     ingest_repo_upsert,
     read_live_file,
     read_live_files,
+    repair_repo_upsert,
 )
 from app.repo_worker import enqueue_parse
 from app.security import require_valid_bearer_token
@@ -145,6 +149,33 @@ def _extract_steps_extras(envelope_data: dict, *, include: bool) -> tuple[float 
     return envelope_data.get("stepsAvgPerDay"), envelope_data.get("stepsDaysSpanned")
 
 
+def _valid_repair_path(kind: str, record_id: str, rel_path: str) -> bool:
+    if not isinstance(record_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", record_id):
+        return False
+    if not isinstance(rel_path, str) or "\\" in rel_path or ".." in rel_path:
+        return False
+    root = RAW_DIR.resolve()
+    if root not in (root / rel_path).resolve().parents:
+        return False
+    if kind == "readiness":
+        return rel_path == f"readiness/{record_id}.md"
+    if kind == "scale":
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", record_id):
+            return False
+        return rel_path == f"{record_id[:4]}/{record_id[5:7]}/{record_id}.md"
+    if kind == "ecg":
+        return rel_path == f"ecg/{record_id}.ecg"
+    if kind == "sessions":
+        parts = rel_path.split("/")
+        return (
+            len(parts) == 3
+            and re.fullmatch(r"\d{4}", parts[0]) is not None
+            and re.fullmatch(r"\d{2}", parts[1]) is not None
+            and parts[2].endswith(f"_{record_id}.md")
+        )
+    return False
+
+
 async def _handle_ingest(
     *,
     envelope: str,
@@ -156,6 +187,8 @@ async def _handle_ingest(
     extra_required_fields: tuple[str, ...] = (),
     include_steps: bool = False,
     include_sleep_quality: bool = False,
+    repair_only: bool = False,
+    conditional: bool = False,
 ) -> JSONResponse:
     """Steps 1-7 minus auth (already enforced by the route's dependency).
     `id_field` is the envelope JSON key holding the record id
@@ -188,6 +221,17 @@ async def _handle_ingest(
             status_code=400, detail={"error": "contentHash must be prefixed with 'sha256:'"}
         )
 
+    base_hash = envelope_data.get("baseHash", "")
+    if conditional and (
+        "baseHash" not in envelope_data
+        or not isinstance(base_hash, str)
+        or (base_hash and not re.fullmatch(r"sha256:[0-9a-f]{64}", base_hash))
+    ):
+        raise HTTPException(status_code=422, detail={"error": "missing or invalid baseHash"})
+
+    must_exist = envelope_data.get("mustExist", False)
+    if conditional and not isinstance(must_exist, bool):
+        raise HTTPException(status_code=422, detail={"error": "invalid mustExist"})
     sleep_quality = _extract_sleep_quality(envelope_data, include=include_sleep_quality)
     steps_avg_per_day, steps_days_spanned = _extract_steps_extras(
         envelope_data, include=include_steps
@@ -202,7 +246,16 @@ async def _handle_ingest(
         steps_avg_per_day=steps_avg_per_day,
         steps_days_spanned=steps_days_spanned,
         sleep_quality=sleep_quality,
+        repair_only=repair_only,
+        conditional=conditional,
+        base_hash=base_hash,
+        require_existing=must_exist if conditional else False,
     )
+
+    if (repair_only or conditional) and not _valid_repair_path(
+        commit_count_key, env.record_id, env.rel_path
+    ):
+        raise HTTPException(status_code=422, detail={"error": "invalid repair path"})
 
     # Step 3: stream upload to temp file while computing SHA-256 incrementally.
     # This avoids buffering large files entirely in RAM (O(batch) -> O(chunk)).
@@ -219,6 +272,8 @@ async def _handle_ingest(
         try:
             with connect(DB_PATH) as conn:
                 result = ingest_fn(conn, env, src_path=temp_path)
+        except RawStoreConflictError as exc:
+            raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
         except OSError as exc:
             # Step 5 failure mode: disk full, permissions, etc. Must not proceed
             # to step 6 or record partial state — connect()'s rollback-on-error
@@ -360,7 +415,7 @@ async def _handle_bulk_ingest(
     all_paths: list[str] = []
 
     try:
-        with connect(DB_PATH) as conn:
+        with raw_store_lock, connect(DB_PATH) as conn:
             for i, (env, temp_path) in enumerate(zip(validated, temp_paths, strict=True)):
                 # Hash mismatch entries were marked as None
                 if env is None:
@@ -396,6 +451,116 @@ async def _handle_bulk_ingest(
         for p in temp_paths:
             if p and p.exists():
                 p.unlink()
+
+
+@router.post("/v1/sync-safe/sessions", dependencies=[Depends(require_valid_bearer_token)])
+async def safe_session(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="sessionId",
+        response_id_key="sessionId",
+        ingest_fn=ingest_session,
+        commit_count_key="sessions",
+        conditional=True,
+    )
+
+
+@router.post("/v1/sync-safe/readiness", dependencies=[Depends(require_valid_bearer_token)])
+async def safe_readiness(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="eventId",
+        response_id_key="eventId",
+        ingest_fn=ingest_readiness,
+        commit_count_key="readiness",
+        include_steps=True,
+        include_sleep_quality=True,
+        conditional=True,
+    )
+
+
+@router.post("/v1/sync-safe/scale-weighins", dependencies=[Depends(require_valid_bearer_token)])
+async def safe_weighin(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="weighInId",
+        response_id_key="weighInId",
+        ingest_fn=ingest_scale_weighin,
+        commit_count_key="scale",
+        conditional=True,
+    )
+
+
+@router.post("/v1/sync-safe/ecg", dependencies=[Depends(require_valid_bearer_token)])
+async def safe_ecg(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="sessionId",
+        response_id_key="sessionId",
+        ingest_fn=ingest_ecg,
+        commit_count_key="ecg",
+        extra_required_fields=("encoding",),
+        conditional=True,
+    )
+
+
+@router.post("/v1/repair/sessions", dependencies=[Depends(require_valid_bearer_token)])
+async def repair_session(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="sessionId",
+        response_id_key="sessionId",
+        ingest_fn=ingest_session,
+        commit_count_key="sessions",
+        repair_only=True,
+    )
+
+
+@router.post("/v1/repair/readiness", dependencies=[Depends(require_valid_bearer_token)])
+async def repair_readiness(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="eventId",
+        response_id_key="eventId",
+        ingest_fn=ingest_readiness,
+        commit_count_key="readiness",
+        include_steps=True,
+        include_sleep_quality=True,
+        repair_only=True,
+    )
+
+
+@router.post("/v1/repair/scale-weighins", dependencies=[Depends(require_valid_bearer_token)])
+async def repair_weighin(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="weighInId",
+        response_id_key="weighInId",
+        ingest_fn=ingest_scale_weighin,
+        commit_count_key="scale",
+        repair_only=True,
+    )
+
+
+@router.post("/v1/repair/ecg", dependencies=[Depends(require_valid_bearer_token)])
+async def repair_ecg(envelope: str = Form(...), file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+    return await _handle_ingest(
+        envelope=envelope,
+        file=file,
+        id_field="sessionId",
+        response_id_key="sessionId",
+        ingest_fn=ingest_ecg,
+        commit_count_key="ecg",
+        extra_required_fields=("encoding",),
+        repair_only=True,
+    )
 
 
 @router.post("/v1/sessions", dependencies=[Depends(require_valid_bearer_token)])
@@ -536,6 +701,29 @@ async def post_ecg_bulk(request: Request) -> JSONResponse:
 _REQUIRED_REPO_ENVELOPE_FIELDS = ("relPath", "op", "contentHash")
 
 
+@router.post("/v1/repair/repo", dependencies=[Depends(require_valid_bearer_token)])
+async def repair_repo(
+    envelope: str = Form(...),
+    file: UploadFile = File(...),  # noqa: B008
+) -> JSONResponse:
+    try:
+        data = json.loads(envelope)
+        rel_path = data["relPath"]
+        content_hash = data["contentHash"]
+        raw = await file.read(BULK_MAX_TOTAL_BYTES + 1)
+        if len(raw) > BULK_MAX_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail={"error": "repair file exceeds size limit"})
+        result = repair_repo_upsert(rel_path=rel_path, content_hash=content_hash, raw_bytes=raw)
+    except RawStoreConflictError as exc:
+        raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
+    if result.status == "stored":
+        enqueue_parse(rel_path, content_hash, "upsert")
+        request_commit(repo=1, paths=[rel_path])
+    return JSONResponse({"relPath": result.rel_path, "status": result.status})
+
+
 @router.post("/v1/repo", dependencies=[Depends(require_valid_bearer_token)])
 async def post_repo(
     envelope: str = Form(...),
@@ -612,8 +800,7 @@ async def post_repo(
     return JSONResponse({"relPath": result.rel_path, "status": result.status})
 
 
-@router.post("/v1/repo/bulk", dependencies=[Depends(require_valid_bearer_token)])
-async def post_repo_bulk(request: Request) -> JSONResponse:
+async def _post_repo_bulk(request: Request, *, conditional: bool = False) -> JSONResponse:
     """docs/backup/OPTIMIZATION.md point 2: N repo upserts/deletes in one
     request, one debounced commit.
 
@@ -662,7 +849,9 @@ async def post_repo_bulk(request: Request) -> JSONResponse:
             )
         files_by_index[i] = data
 
-    results, touched, notes, paths = ingest_repo_bulk(entries, files_by_index)
+    results, touched, notes, paths = ingest_repo_bulk(
+        entries, files_by_index, conditional=conditional
+    )
 
     if touched:
         note = "; ".join(notes) if notes else None
@@ -679,11 +868,21 @@ async def post_repo_bulk(request: Request) -> JSONResponse:
     )
 
 
+@router.post("/v1/repo/bulk", dependencies=[Depends(require_valid_bearer_token)])
+async def post_repo_bulk(request: Request) -> JSONResponse:
+    return await _post_repo_bulk(request)
+
+
+@router.post("/v1/sync-safe/repo/bulk", dependencies=[Depends(require_valid_bearer_token)])
+async def post_safe_repo_bulk(request: Request) -> JSONResponse:
+    return await _post_repo_bulk(request, conditional=True)
+
+
 @router.get("/v1/manifest", dependencies=[Depends(require_valid_bearer_token)])
-def get_manifest() -> dict:
+def get_manifest(fresh: bool = False) -> dict:
     """§3.1: content hash of every live file under data/raw/ (everything
     except deleted/ and .git/), keyed by relPath."""
-    return build_manifest()
+    return build_manifest(fresh=fresh)
 
 
 @router.post("/v1/repo/files", dependencies=[Depends(require_valid_bearer_token)])

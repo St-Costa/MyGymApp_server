@@ -31,6 +31,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import tarfile
@@ -42,6 +43,7 @@ from pathlib import Path
 
 from app.config import RAW_DIR
 from app.parsing import SessionParseError, parse_exercise_file, parse_routine_file
+from app.raw_store_lock import locked_raw_store
 from app.storage import (
     mark_repo_file_deleted,
     record_parse_failure,
@@ -241,6 +243,7 @@ def _atomic_write(dest_abs: Path, raw_bytes: bytes) -> None:
             os.close(dir_fd)
 
 
+@locked_raw_store
 def ingest_repo_upsert(
     *,
     rel_path: str,
@@ -279,6 +282,7 @@ def ingest_repo_upsert(
     return RepoResult(rel_path=rel_path, status="stored")
 
 
+@locked_raw_store
 def ingest_repo_delete(*, rel_path: str) -> RepoResult:
     """§2.3. Soft delete: never `rm`. If the file exists, move it with
     `os.rename` into `deleted/<relPath>.<unix_ts>` (no `git mv` fork — see
@@ -310,6 +314,24 @@ def ingest_repo_delete(*, rel_path: str) -> RepoResult:
     return RepoResult(rel_path=rel_path, status="deleted", tombstone_rel=tombstone_rel)
 
 
+@locked_raw_store
+def repair_repo_upsert(*, rel_path: str, content_hash: str, raw_bytes: bytes) -> RepoResult:
+    """Restore only absent files and never resurrect a recorded deletion."""
+    from app.ingestion import Envelope, RawStoreConflictError, restore_missing_raw_file
+
+    target = validate_rel_path(rel_path)
+    if _sha256_hex(raw_bytes) != content_hash:
+        raise ValueError("contentHash mismatch")
+    deleted_dir = RAW_DIR / "deleted" / Path(rel_path).parent
+    if deleted_dir.is_dir() and any(
+        item.name.startswith(target.name + ".") for item in deleted_dir.iterdir()
+    ):
+        raise RawStoreConflictError("server has a deletion tombstone for this file")
+    env = Envelope("repo", rel_path, content_hash, "", "")
+    created = restore_missing_raw_file(env, raw_bytes, None)
+    return RepoResult(rel_path=rel_path, status="stored" if created else "duplicate")
+
+
 # ---------------------------------------------------------------------------
 # Batch write — POST /v1/repo/bulk (docs/backup/OPTIMIZATION.md point 2)
 # ---------------------------------------------------------------------------
@@ -329,9 +351,12 @@ class BulkEntryResult:
     error: str | None = None
 
 
+@locked_raw_store
 def ingest_repo_bulk(
     entries: list[dict],
     files_by_index: dict[int, bytes],
+    *,
+    conditional: bool = False,
 ) -> tuple[list[BulkEntryResult], int, list[str], list[str]]:
     """N repo upserts/deletes in one request. `entries[i]` is
     `{relPath, op, contentHash}`; `files_by_index[i]` is the raw bytes for
@@ -377,6 +402,35 @@ def ingest_repo_bulk(
             continue
 
         try:
+            if conditional:
+                from app.ingestion import Envelope, check_conditional_write
+
+                base = entry.get("baseHash")
+                if not isinstance(base, str) or (
+                    base and not re.fullmatch(r"sha256:[0-9a-f]{64}", base)
+                ):
+                    raise ValueError("missing or invalid baseHash")
+                dest = validate_rel_path(rel_path)
+                if not dest.exists() and op == "upsert":
+                    deleted = RAW_DIR / "deleted" / Path(rel_path).parent
+                    if deleted.is_dir() and any(
+                        x.name.startswith(dest.name + ".") for x in deleted.iterdir()
+                    ):
+                        raise ValueError("server has a deletion tombstone for this file")
+                must_exist = entry.get("mustExist", False)
+                if not isinstance(must_exist, bool):
+                    raise ValueError("invalid mustExist")
+                env = Envelope(
+                    "repo",
+                    rel_path,
+                    content_hash,
+                    "",
+                    "",
+                    conditional=True,
+                    base_hash=base,
+                    require_existing=must_exist,
+                )
+                check_conditional_write(env, content_hash if op == "upsert" else "")
             if op == "upsert":
                 raw_bytes = files_by_index.get(i)
                 if raw_bytes is None:
@@ -561,7 +615,8 @@ def _compute_manifest_files(
     return dict(sorted(files.items())), stats
 
 
-def build_manifest() -> dict:
+@locked_raw_store
+def build_manifest(*, fresh: bool = False) -> dict:
     """§3.1. Content hash of every live file, keyed by its relPath (forward
     slashes). `generatedAt` is an ISO-8601 UTC timestamp.
 
@@ -572,7 +627,9 @@ def build_manifest() -> dict:
     global _manifest_cache, _manifest_cache_key, _manifest_cache_stats
     key = (_git_head(), _current_write_generation())
     with _manifest_lock:
-        if _manifest_cache is not None and _manifest_cache_key == key:
+        if fresh:
+            files, _ = _compute_manifest_files()
+        elif _manifest_cache is not None and _manifest_cache_key == key:
             files = _manifest_cache
         else:
             files, stats = _compute_manifest_files(_manifest_cache, _manifest_cache_stats)
@@ -582,6 +639,7 @@ def build_manifest() -> dict:
     return {
         "generatedAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files": files,
+        **({"fresh": True} if fresh else {}),
     }
 
 
