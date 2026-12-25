@@ -41,6 +41,11 @@ def _run(module, *argv) -> int:
         sys.argv = old_argv
 
 
+def _boom(*args, **kwargs):
+    # Module-level so the worker can pickle it into its child process.
+    raise RuntimeError("simulated: analysis unavailable at upload time")
+
+
 def _upload_without_auto_analysis(app_client, monkeypatch, ecg_bytes) -> None:
     """Simulates a recording that landed before automatic analysis existed
     (or that failed at upload time) — same technique as
@@ -48,12 +53,10 @@ def _upload_without_auto_analysis(app_client, monkeypatch, ecg_bytes) -> None:
     something in it for analyze_ecg.py to pick up."""
     import app.ingestion
 
-    def _boom(*args, **kwargs):
-        raise RuntimeError("simulated: analysis unavailable at upload time")
-
     monkeypatch.setattr(app.ingestion, "analyze_ecg_recording", _boom)
     response = post_ecg(app_client, ecg_bytes)
     assert response.status_code == 200
+    settle_ecg()
 
 
 def test_all_analyzes_every_queued_recording(app_client, monkeypatch) -> None:
@@ -85,6 +88,7 @@ def test_all_is_a_noop_once_queue_is_drained(app_client) -> None:
     """A normal upload is auto-analyzed already, so --all should find
     nothing left to do — not re-analyze it."""
     post_ecg(app_client, build_ecg_bytes())
+    settle_ecg()
 
     module = _load_analyze_ecg()
     exit_code = _run(module, "--all")
@@ -117,6 +121,7 @@ def test_specific_session_id_forces_reanalysis(app_client) -> None:
 
 def test_stale_reanalyzes_only_rows_below_current_schema_version(app_client) -> None:
     post_ecg(app_client, build_ecg_bytes(samples=synthetic_ecg_samples(130, 20, 75, seed=3)))
+    settle_ecg()
 
     conn = _db_conn(app_client)
     with conn:

@@ -2,6 +2,7 @@
 docs/sync-ingestion/ECG_SPEC.md for the live POST /v1/ecg endpoint."""
 
 import gzip
+import os
 import sqlite3
 import struct
 
@@ -432,20 +433,56 @@ def test_flat_signal_upload_gets_no_result_not_zeros(app_client) -> None:
     assert row == (None, None)
 
 
+def _boom(*args, **kwargs):
+    # Module-level so the worker can pickle it into its child process.
+    raise RuntimeError("simulated analysis crash")
+
+
+def _child_pid(*args, **kwargs) -> int:
+    return os.getpid()
+
+
+def _killed(*args, **kwargs) -> None:
+    os._exit(1)  # what an OOM kill looks like from the parent
+
+
+def test_analysis_runs_outside_the_server_process() -> None:
+    """Analysis on a server thread holds the GIL and slows every request the
+    phone makes right after its upload (the end-of-session backup check)."""
+    from app.ecg_worker import _run_isolated
+
+    assert _run_isolated(_child_pid) != os.getpid()
+
+
+def test_worker_survives_a_killed_analysis_process(app_client, monkeypatch) -> None:
+    import app.ingestion
+
+    real = app.ingestion.analyze_ecg_recording
+    monkeypatch.setattr(app.ingestion, "analyze_ecg_recording", _killed)
+    assert post_ecg(app_client, build_ecg_bytes()).status_code == 200
+    settle_ecg()
+
+    monkeypatch.setattr(app.ingestion, "analyze_ecg_recording", real)
+    second = build_ecg_bytes(sample_rate=250)
+    assert post_ecg(app_client, second, session_id="aabbccdd").status_code == 200
+    settle_ecg()
+
+    analyzed = _db_conn(app_client).execute("SELECT session_id FROM ecg_analysis").fetchall()
+    assert analyzed == [("aabbccdd",)]
+
+
 def test_analysis_failure_does_not_fail_the_upload(app_client, monkeypatch) -> None:
     """A bug/exception in the analysis engine must never take down an
     otherwise-successful upload — the raw file and header row are already
     safely stored by the time analysis runs."""
     import app.ingestion
 
-    def _boom(*args, **kwargs):
-        raise RuntimeError("simulated analysis crash")
-
     monkeypatch.setattr(app.ingestion, "analyze_ecg_recording", _boom)
 
     response = post_ecg(app_client, build_ecg_bytes())
     assert response.status_code == 200
     assert response.json() == {"sessionId": "3c4d5e6f", "status": "stored"}
+    settle_ecg()
 
     conn = _db_conn(app_client)
     # The recording itself is still there...

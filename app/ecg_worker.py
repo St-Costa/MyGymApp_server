@@ -6,6 +6,12 @@ every workout. Now the handler only fsyncs the bytes, commits the header row,
 enqueues `(session_id, raw_path)`, and returns `{"status": "stored"}`; this
 drains that queue with the same analyze_one function analyze_ecg.py uses.
 
+The waveform math itself runs in a child process, not on this thread: it is
+seconds of mostly pure-Python CPU, and sharing the GIL with it made every
+request served meanwhile 10-20x slower — notably the fresh manifest the phone
+asks for right after uploading a workout's ECG. File read and DB writes stay
+on the worker thread.
+
 Failure domains stay split exactly as before: an analysis bug or edge case is
 logged and the recording stays in the `analyzed_at IS NULL` queue for a later
 `analyze_ecg.py --stale` retry — the upload itself already succeeded. The queue
@@ -19,9 +25,13 @@ worker must honor that patch so a simulated failure stays failed.
 """
 
 import logging
+import multiprocessing
+import os
 import queue
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 from analyze_ecg import analyze_one
 from app.config import DB_PATH
@@ -47,6 +57,21 @@ def enqueue_ecg_analysis(session_id: str, raw_path: str) -> None:
 _SENTINEL = ("", "")
 
 
+def _run_isolated(fn, *args, **kwargs):
+    """Runs `fn` in a fresh low-priority child process and returns its result
+    (or re-raises its exception). One process per recording: uploads are about
+    one a day, so the few seconds of scientific-stack import are cheaper than
+    keeping its RAM resident, and a killed child can't leave a broken pool
+    behind. `spawn`, not `fork`: this process is multi-threaded."""
+    with ProcessPoolExecutor(
+        max_workers=1,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=os.nice,
+        initargs=(10,),
+    ) as pool:
+        return pool.submit(fn, *args, **kwargs).result()
+
+
 def _worker_loop() -> None:
     import app.ingestion
 
@@ -62,7 +87,7 @@ def _worker_loop() -> None:
                     conn,
                     session_id,
                     raw_path,
-                    analyze_fn=app.ingestion.analyze_ecg_recording,
+                    analyze_fn=partial(_run_isolated, app.ingestion.analyze_ecg_recording),
                 )
         except Exception:
             # Same contract as the old in-request try/except: never take down

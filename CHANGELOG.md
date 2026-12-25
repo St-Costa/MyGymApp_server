@@ -24,6 +24,9 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ### Changed
 
+- ECG analysis runs in a separate low-priority process instead of a server thread, so it no
+  longer slows the requests the phone makes right after a workout, and computes only the
+  nonlinear HRV indices it stores (same values, less CPU).
 - Single-query weekly trend series, lazy scientific-stack imports, WAL SQLite mode,
   parent-dir fsyncs, and streaming batch reads — same wire contracts, lower latency/RAM.
 
