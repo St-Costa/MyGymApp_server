@@ -71,7 +71,7 @@ Fractal scaling exponent of the RR-interval series. Declines from ~1.0-1.5 at re
 effort toward ~0.5 as exercise intensity rises; crossing **0.75** closely tracks the first
 ventilatory/lactate threshold (VT1) in exercise-physiology literature (validated r≈0.97-0.99
 against gas-exchange VT1 in incremental-exercise studies). Computed via
-`neurokit2.hrv_nonlinear`'s `HRV_DFA_alpha1` output, fed the same RR-interval series
+`neurokit2.fractal_dfa` with `hrv_nonlinear`'s short-term windows (4-11 beats), fed the same RR-interval series
 `compute_hrv_metrics`/`compute_poincare_metrics` already use — no separate implementation.
 
 **Caveats carried into the stored value's interpretation** (not encoded in code, since
@@ -101,14 +101,16 @@ segmentation, which the project doesn't have the input data for yet.
 ### 4. Nonlinear HRV extras (SampEn, CSI, CVI)
 
 Sample entropy and Cardiac Sympathetic/Vagal Index, alongside SD1/SD2 (already computed by
-the existing Poincaré port) — also from `neurokit2.hrv_nonlinear`, same call as DFA-α1
-above, so these come "for free" alongside it rather than needing a separate pass over the
-RR series.
+the existing Poincaré port). SampEn uses `neurokit2.entropy_sample`; CSI/CVI are ratios of
+the Poincaré axes. All four nonlinear values match `neurokit2.hrv_nonlinear`, which is
+deliberately *not* called: it computes ~100 indices, and its unused multiscale entropies
+were about half of the whole analysis' CPU time.
 
-**Performance cap — recent-window approximation, not whole-session**: `hrv_nonlinear`'s
+**Performance cap — recent-window approximation, not whole-session**: neurokit2's
 SampEn estimator is O(n²) in RR-interval count. Measured at ~1.4s for 800 intervals but
 100+ seconds by ~12,000 (an ordinary multi-hour gym session), which is unacceptable for
-the synchronous in-request analysis path (`app.ingestion.ingest_ecg`). DFA-α1/SampEn/
+the synchronous in-request path the analysis ran on at the time (it now runs in a child
+process of `app/ecg_worker.py`; the cap stays so values remain comparable). DFA-α1/SampEn/
 CSI/CVI are therefore computed over only the **most recent 800 RR intervals**
 (`_NONLINEAR_RR_CAP` in `app/ecg_analysis.py`), not the full session — an explicit,
 documented approximation, not a silent truncation. LF/HF (§3) is *not* capped:

@@ -616,17 +616,16 @@ class NeuroKitDerivedMetrics:
 _MIN_RR_FOR_NEUROKIT = 30
 _MIN_SECONDS_FOR_FREQUENCY_DOMAIN = 60.0
 
-# hrv_nonlinear's SampEn estimator is O(n^2) in the number of RR intervals —
+# neurokit2's SampEn estimator is O(n^2) in the number of RR intervals —
 # measured at ~1.4s for 800 points but growing to 100+ seconds by ~12,000
 # points (a multi-hour gym session easily produces this many beats),
-# unacceptable for the synchronous in-request analysis path
-# (app.ingestion.ingest_ecg). Capped to the most recent _NONLINEAR_RR_CAP
-# intervals rather than run over the whole session — an explicit, documented
-# approximation (recent-window nonlinear HRV, not whole-session), not a
-# silent truncation. LF/HF below is *not* capped: hrv_frequency's PSD
-# estimation is O(n log n) and stayed under 0.2s even on the ~12,000-point
-# case, so there's no performance reason to sacrifice its whole-session
-# accuracy.
+# unacceptable for the synchronous in-request path the analysis ran on at the
+# time. Capped to the most recent _NONLINEAR_RR_CAP intervals rather than run
+# over the whole session — an explicit, documented approximation (recent-window
+# nonlinear HRV, not whole-session), not a silent truncation. LF/HF below is
+# *not* capped: hrv_frequency's PSD estimation is O(n log n) and stayed under
+# 0.2s even on the ~12,000-point case, so there's no performance reason to
+# sacrifice its whole-session accuracy.
 _NONLINEAR_RR_CAP = 800
 
 
@@ -634,7 +633,7 @@ def compute_neurokit_derived_metrics(
     peaks: list[int], sample_rate: int, rr: list[float]
 ) -> NeuroKitDerivedMetrics:
     """DFA-alpha1, frequency-domain HRV (LF/HF), and nonlinear extras
-    (SampEn, CSI, CVI) — all from neurokit2.hrv_nonlinear/hrv_frequency, fed
+    (SampEn, CSI, CVI) — the first two and LF/HF from neurokit2, fed
     the same peak positions detect_r_peaks already produced (no separate
     peak detection pass). Each field is independently None if neurokit2
     couldn't compute it (e.g. LF/HF needs more time coverage than a short
@@ -658,18 +657,23 @@ def compute_neurokit_derived_metrics(
         # for performance, not run over the full peak list like hrv_frequency
         # below.
         nonlinear_peaks = np.asarray(peaks[-_NONLINEAR_RR_CAP:])
-        # We only ever read HRV_DFA_alpha1 (short-term exponent), never the
-        # long-term alpha2 neurokit2 also attempts — on a recording too
-        # short for alpha2's larger window range it warns loudly about that
-        # every single call, which is just noise for a metric this function
-        # doesn't use. Suppressed narrowly (this call only, not globally).
+        rri = np.diff(nonlinear_peaks) / sample_rate * 1000
+        # Only these four, not nk.hrv_nonlinear(): that computes ~100 indices
+        # (three multiscale entropies alone were half of the whole analysis'
+        # CPU time) to read four. Parameters replicate hrv_nonlinear's, so
+        # values match what it stored for older recordings —
+        # test_nonlinear_metrics_match_hrv_nonlinear pins that.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
-            nonlinear = nk.hrv_nonlinear(nonlinear_peaks, sampling_rate=sample_rate, show=False)
-        dfa_alpha1 = _finite_or_none(nonlinear["HRV_DFA_alpha1"].iloc[0])
-        sample_entropy = _finite_or_none(nonlinear["HRV_SampEn"].iloc[0])
-        csi = _finite_or_none(nonlinear["HRV_CSI"].iloc[0])
-        cvi = _finite_or_none(nonlinear["HRV_CVI"].iloc[0])
+            sd1 = np.std((rri[:-1] - rri[1:]) / np.sqrt(2), ddof=1)
+            sd2 = np.std((rri[:-1] + rri[1:]) / np.sqrt(2), ddof=1)
+            length, width = 4 * sd2, 4 * sd1
+            csi = _finite_or_none(length / width)
+            cvi = _finite_or_none(np.log10(length * width))
+            dfa_alpha1 = _finite_or_none(nk.fractal_dfa(rri, scale=np.arange(4, 12))[0])
+            sample_entropy = _finite_or_none(
+                nk.entropy_sample(rri, delay=1, dimension=2, tolerance=0.2 * np.std(rri, ddof=1))[0]
+            )
     except Exception:
         # neurokit2's nonlinear estimators can fail on edge-case RR
         # distributions (e.g. DFA's internal windowing needs a minimum

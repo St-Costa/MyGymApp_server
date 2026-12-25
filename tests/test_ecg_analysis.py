@@ -5,6 +5,7 @@ commit message for the by-hand derivations), not just "whatever the code
 currently outputs" — a wrong port should fail these, not just codify itself.
 """
 
+import math
 import random
 import struct
 
@@ -574,6 +575,32 @@ def test_neurokit_derived_metrics_produces_values_for_a_realistic_recording() ->
     assert result.hrv_lf is not None
     assert result.hrv_hf is not None
     assert result.hrv_lf_hf is not None
+
+
+def test_nonlinear_metrics_match_hrv_nonlinear() -> None:
+    """We compute only the four indices we store instead of calling
+    nk.hrv_nonlinear (which computes ~100). They must stay equal to its
+    output, or new recordings stop being comparable with stored ones."""
+    import neurokit2 as nk
+
+    from app.ecg_analysis import compute_neurokit_derived_metrics, rr_intervals_ms
+
+    rng = random.Random(7)
+    sample_rate = 130
+    peaks = [0]
+    for i in range(400):
+        rr_s = 0.7 + 0.1 * math.sin(i / 15) + rng.gauss(0, 0.03)
+        peaks.append(peaks[-1] + round(rr_s * sample_rate))
+
+    result = compute_neurokit_derived_metrics(
+        peaks, sample_rate, rr_intervals_ms(peaks, sample_rate)
+    )
+    reference = nk.hrv_nonlinear(peaks, sampling_rate=sample_rate).iloc[0]
+
+    assert result.dfa_alpha1 == pytest.approx(reference["HRV_DFA_alpha1"], rel=1e-9)
+    assert result.sample_entropy == pytest.approx(reference["HRV_SampEn"], rel=1e-9)
+    assert result.csi == pytest.approx(reference["HRV_CSI"], rel=1e-9)
+    assert result.cvi == pytest.approx(reference["HRV_CVI"], rel=1e-9)
 
 
 def test_neurokit_derived_metrics_frequency_domain_needs_more_duration_than_rr_count() -> None:
